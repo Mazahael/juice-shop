@@ -4,12 +4,13 @@
 #
 #  Этапы:
 #   1. Secrets  — Gitleaks: поиск секретов в репозитории
-#   2. SAST     — Semgrep + CodeQL: анализ кода JS/TS
+#   2. SAST     — Semgrep + CodeQL: анализ кода JS/TS и Python;
+#                 Semgrep (Solidity, Python) и ShellCheck (Shell)
 #   3. SCA      — Trivy fs: уязвимые зависимости npm
 #   4. Config   — Hadolint + Trivy config: Dockerfile и конфигурация
 #   5. Build    — сборка Docker-образа и публикация в GHCR
 #   6. Image    — Trivy image: уязвимости в собранном образе
-#   7. DAST     — OWASP ZAP: baseline, full scan, API scan
+#   7. DAST     — OWASP ZAP: baseline (+AJAX-паук), full scan, API scan
 #   8. Gate     — Security Gate: пороги, отчёт, комментарий в PR
 #   9. Deploy   — доставка на VPS по SSH (только ветка master)
 # ─────────────────────────────────────────────────────────────
@@ -103,9 +104,35 @@ jobs:
 
   # ─────────────── 2b. SAST: CodeQL ───────────────
   sast-codeql:
-    name: "2. SAST: CodeQL"
+    name: "2. SAST: CodeQL (${{ matrix.language }})"
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          # для JS/TS сохраняем прежнюю категорию, чтобы не потерять историю находок
+          category: ${{ matrix.language == 'javascript-typescript' && 'codeql' || format('codeql-{0}', matrix.language) }}
+
+  # ─────────────── 2c. SAST: Solidity, Python, Shell ───────────────
+  sast-extra:
+    name: "2. SAST: Solidity, Python, Shell"
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write
@@ -113,15 +140,78 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: github/codeql-action/init@v4
-        with:
-          languages: javascript-typescript
-          build-mode: none
-          queries: security-extended
+      # Смарт-контракты Solidity — фрагменты кода для заданий (импорты по URL),
+      # скомпилировать их нельзя, поэтому используем Semgrep: ему компиляция не нужна
+      - name: Semgrep (Solidity, Python)
+        run: |
+          mkdir -p out && chmod 777 out
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:latest \
+            semgrep scan --metrics=off \
+              --config p/smart-contracts \
+              --config p/python \
+              --include '*.sol' --include '*.py' \
+              --sarif --output out/semgrep-extra.sarif || true
+          if ! jq -e '.runs' out/semgrep-extra.sarif > /dev/null 2>&1; then
+            rm -f out/semgrep-extra.sarif
+            echo "::warning::Semgrep (Solidity, Python) не создал отчёт"
+          fi
 
-      - uses: github/codeql-action/analyze@v4
+      - name: ShellCheck (Shell)
+        run: |
+          mkdir -p out
+          FILES=$(git ls-files '*.sh')
+          echo "Скрипты: $FILES"
+          if [ -z "$FILES" ]; then echo '{"comments":[]}' > out/shellcheck.json
+          else
+            docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:stable -f json1 $FILES > out/shellcheck.json || true
+          fi
+          # ShellCheck не умеет SARIF — переводим его JSON в SARIF для вкладки Security
+          jq '{
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            version: "2.1.0",
+            runs: [{
+              tool: {driver: {
+                name: "ShellCheck",
+                informationUri: "https://www.shellcheck.net",
+                rules: ([.comments[].code] | unique | map({
+                  id: ("SC" + tostring),
+                  shortDescription: {text: ("ShellCheck SC" + tostring)},
+                  helpUri: ("https://www.shellcheck.net/wiki/SC" + tostring)}))
+              }},
+              results: [.comments[] | {
+                ruleId: ("SC" + (.code | tostring)),
+                level: (if .level == "error" then "error" elif .level == "warning" then "warning" else "note" end),
+                message: {text: .message},
+                locations: [{physicalLocation: {
+                  artifactLocation: {uri: .file},
+                  region: {startLine: .line, startColumn: .column}}}]
+              }]
+            }]
+          }' out/shellcheck.json > out/shellcheck.sarif
+          echo "Замечаний ShellCheck: $(jq '.comments | length' out/shellcheck.json)"
+
+      - name: Upload Semgrep (Solidity, Python) to GitHub Security
+        if: always() && hashFiles('out/semgrep-extra.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
         with:
-          category: codeql
+          sarif_file: out/semgrep-extra.sarif
+          category: semgrep-extra
+
+      - name: Upload ShellCheck to GitHub Security
+        if: always() && hashFiles('out/shellcheck.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: out/shellcheck.sarif
+          category: shellcheck
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-extra
+          path: |
+            out/semgrep-extra.sarif
+            out/shellcheck.json
+          if-no-files-found: ignore
 
   # ─────────────── 3. SCA: зависимости ───────────────
   sca:
@@ -325,10 +415,11 @@ jobs:
           [ -f swagger.yml ] && cp swagger.yml zap/
           chmod -R 777 zap
 
-      - name: "ZAP Baseline scan (пассивный)"
+      # -j: дополнительно AJAX-паук (браузер), т.к. Juice Shop — одностраничное приложение на Angular
+      - name: "ZAP Baseline scan (пассивный, обычный + AJAX-паук)"
         run: |
           docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
-            zap-baseline.py -t http://localhost:3000 -m 2 -I \
+            zap-baseline.py -t http://localhost:3000 -m 2 -j -I \
             -J zap-baseline.json -r zap-baseline.html -w zap-baseline.md || true
 
       - name: "ZAP Full scan (активный)"
@@ -360,7 +451,7 @@ jobs:
   # ─────────────── 8. Security Gate ───────────────
   security-gate:
     name: "8. Security Gate"
-    needs: [secrets, sast-semgrep, sast-codeql, sca, config, image-scan, dast]
+    needs: [secrets, sast-semgrep, sast-codeql, sast-extra, sca, config, image-scan, dast]
     if: always()
     runs-on: ubuntu-latest
     permissions:
